@@ -51,8 +51,11 @@ class Engine:
         d = self.store.load_day(sess.date + self.tag)
         return bool(d and d.get("finalized"))
 
-    def run(self, max_runtime_min: float | None = None) -> None:
+    def run(self, max_runtime_min: float | None = None) -> str:
         """Loop until there's no session to work on (weekend / holiday) or the runtime cap is reached.
+
+        Returns "continue" when it stopped only because of the runtime cap (the caller should start the next run
+        right away), or "done" when there's nothing to do for hours.
 
         In 15-min-delayed phases the whole simulation runs 15 minutes behind the wall clock ("market time"):
         every decision uses only news and prices known at that market time, and fills at that time's price.
@@ -62,19 +65,30 @@ class Engine:
         last_now: datetime | None = None
         while True:
             wall = self.p.wall_now()
+            if minutes_between(started, wall) >= max_runtime_min:
+                log.info("Max runtime reached; saving and handing over to the next run.")
+                if self.day:
+                    self.save()
+                self.publish(force=True)
+                return "continue"
             sessions = self.p.sessions(wall)
             active = next((s for s in sessions if s.start <= wall < s.end + self.GRACE and not self._is_finalized(s)),
                           None)
             if active is None:
                 nxt = next((s for s in sessions if s.start > wall), None)
-                if nxt and nxt.start - wall <= timedelta(minutes=30):
-                    self.p.sleep(min(self.s.poll_seconds, max(1.0, (nxt.start - wall).total_seconds())))
+                left = timedelta(minutes=max_runtime_min - minutes_between(started, wall))
+                if nxt and nxt.start - wall <= min(left, timedelta(hours=5)):
+                    # next session starts within this run's time: wait for it here
+                    self.store.write_latest({"status": "closed", "updated_at": iso(wall), "next_start": iso(nxt.start),
+                                             "day": self.store.latest_day()})
+                    self.publish()
+                    self.p.sleep(min(self.s.poll_seconds * 5, max(1.0, (nxt.start - wall).total_seconds())))
                     continue
                 log.info("No trading session now; next starts %s. Nothing to do.", iso(nxt.start) if nxt else "?")
                 self.store.write_latest({"status": "closed", "updated_at": iso(wall),
                                          "next_start": iso(nxt.start) if nxt else None, "day": self.store.latest_day()})
                 self.publish(force=True)
-                return
+                return "done"
             phase = active.phase(wall)
             feed, delay = self.p.price_mode(phase if phase != "closed" else "after-hours")
             now = wall - timedelta(minutes=delay)
@@ -91,11 +105,6 @@ class Engine:
             self._ensure_day(active, now)
             self.cycle(now, active, feed, delay)
             last_now = now
-            if minutes_between(started, self.p.wall_now()) >= max_runtime_min:
-                log.info("Max runtime reached; saving and handing over to the next scheduled run.")
-                self.save()
-                self.publish(force=True)
-                return
             self.p.sleep(self.s.poll_seconds)
 
     def _ensure_day(self, sess: Session, now: datetime) -> None:

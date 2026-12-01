@@ -29,6 +29,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--publish", action="store_true", help="force-push the data dir to a branch")
     ap.add_argument("--branch", help="results branch (default: data, or data-moomoo)")
     ap.add_argument("--max-runtime-min", type=float, help="stop after N minutes (next run resumes)")
+    ap.add_argument("--continue-flag", help="file to create when the run stopped only because of the time cap, "
+                                            "so the caller can start the next run immediately")
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
@@ -73,7 +75,12 @@ def main(argv: list[str] | None = None) -> int:
     engine = Engine(settings, provider, scorer, Store(data_dir, publish_enabled=args.publish, branch=branch),
                     tag="-demo" if args.demo else "", mirror=mirror)
     try:
-        engine.run(max_runtime_min=max_rt)
+        result = engine.run(max_runtime_min=max_rt)
+        logging.info("Run finished: %s", result)
+        if args.continue_flag and result == "continue":
+            with open(args.continue_flag, "w", encoding="utf-8") as f:
+                f.write("continue
+")
     finally:
         if hasattr(provider, "shutdown"):
             provider.shutdown()

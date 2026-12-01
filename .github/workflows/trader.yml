@@ -19,6 +19,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write   # lets a run start its own successor
 
 jobs:
   run:
@@ -55,5 +56,13 @@ jobs:
           if [ "${{ github.event.inputs.demo }}" = "true" ]; then
             python -m bot.run --demo --data-dir data --publish
           else
-            python -m bot.run --data-dir data --publish --max-runtime-min 340
+            python -m bot.run --data-dir data --publish --max-runtime-min 340 --continue-flag .continue
           fi
+
+      # GitHub's timed schedule is best-effort and often skips runs, so a run that stopped only because of the
+      # 6 h job limit starts the next one itself. The 30-min schedule above stays as a backup.
+      - name: Start the next run
+        if: always() && hashFiles('.continue') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run trader.yml --ref "${{ github.ref_name }}"

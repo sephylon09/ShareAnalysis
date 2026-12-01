@@ -244,8 +244,12 @@ class DemoDayTest(unittest.TestCase):
         s = Settings()
         s.poll_seconds = 180  # 3-minute steps keep the 24 h demo session quick
         s.publish_every_min = 1e9
+        # a run that hits its time cap asks for a successor and the next run resumes the same session
+        first = Engine(s, DemoProvider("2026-11-24", seed=3), LexiconScorer(), Store(d), tag="-demo")
+        self.assertEqual(first.run(max_runtime_min=600), "continue")
         e = Engine(s, DemoProvider("2026-11-24", seed=3), LexiconScorer(), Store(d), tag="-demo")
-        e.run(max_runtime_min=100_000)
+        e.p.now = first.p.now  # the next run starts where the first one stopped
+        self.assertEqual(e.run(max_runtime_min=100_000), "done")
         day = json.loads(open(f"{d}/days/2026-11-24-demo.json", encoding="utf-8").read())
         self.assertTrue(day["finalized"])
         self.assertEqual(day["positions"], [])
