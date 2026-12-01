@@ -10,6 +10,7 @@ from bot.config import Settings
 from bot.demo import DemoProvider
 from bot.engine import Engine
 from bot.market import Article, Quote
+from bot.notify import TelegramNotifier
 from bot.sessions import Session
 from bot.scorer import ClaudeScorer, LexiconScorer
 from bot.store import Store
@@ -282,9 +283,10 @@ class DemoDayTest(unittest.TestCase):
         s.poll_seconds = 180  # 3-minute steps keep the 24 h demo session quick
         s.publish_every_min = 1e9
         # a run that hits its time cap asks for a successor and the next run resumes the same session
-        first = Engine(s, DemoProvider("2026-11-24", seed=3), LexiconScorer(), Store(d), tag="-demo")
+        sent = RecordingNotifier()
+        first = Engine(s, DemoProvider("2026-11-24", seed=3), LexiconScorer(), Store(d), tag="-demo", notifier=sent)
         self.assertEqual(first.run(max_runtime_min=600), "continue")
-        e = Engine(s, DemoProvider("2026-11-24", seed=3), LexiconScorer(), Store(d), tag="-demo")
+        e = Engine(s, DemoProvider("2026-11-24", seed=3), LexiconScorer(), Store(d), tag="-demo", notifier=sent)
         e.p.now = first.p.now  # the next run starts where the first one stopped
         self.assertEqual(e.run(max_runtime_min=100_000), "done")
         day = json.loads(open(f"{d}/days/2026-11-24-demo.json", encoding="utf-8").read())
@@ -297,6 +299,66 @@ class DemoDayTest(unittest.TestCase):
         self.assertTrue(all(p["correct"] is not None for p in day["predictions"]))
         idx = json.loads(open(f"{d}/index.json", encoding="utf-8").read())
         self.assertEqual([r["date"] for r in idx["days"]], ["2026-11-24-demo"])  # one row per day, no duplicates
+        # one Telegram alert per entry and one per exit, none repeated across the restart
+        self.assertGreater(len(day["trades"]), 0)
+        self.assertEqual(sum(m.startswith(("🟢", "🔻")) for m in sent.msgs), len(day["trades"]))
+        self.assertEqual(sum(m.startswith(("✅", "❌", "➖")) for m in sent.msgs), len(day["trades"]))
+
+
+class RecordingNotifier(TelegramNotifier):
+    def __init__(self):
+        super().__init__("t", "c")
+        self.msgs = []
+
+    def send(self, text):
+        self.msgs.append(text)
+        return True
+
+
+class TelegramTests(unittest.TestCase):
+    pos = {"symbol": "NVDA", "side": "SHORT", "shares": 70, "confidence": 81, "headline": "Chip export ban widens",
+           "entry_time": "2026-12-01T14:41:00Z", "entry_market_price": 142.10, "entry_price": 142.09,
+           "entry_session": "regular", "exit_time": "2026-12-01T15:30:00Z", "exit_price": 140.51,
+           "exit_session": "regular", "pnl_usd": 110.6, "pnl_pct": 1.11, "held_min": 49, "exit_reason": "Trailing stop",
+           "plan": {"stop_price": 144.24, "target_price": 136.4, "latest_exit_time": "2026-12-02T00:50:00Z"}}
+
+    def test_messages_show_singapore_time_first(self):
+        msg = TelegramNotifier.entry_text(self.pos)
+        self.assertIn("SHORT NVDA", msg)
+        self.assertIn("Tue 22:41 SGT (09:41 ET)", msg)
+        self.assertIn("out by Wed 08:50 SGT (19:50 ET)", msg)
+        self.assertNotIn("delayed", msg)
+        out = TelegramNotifier.exit_text(self.pos, delay_min=15)
+        self.assertIn("COVERED NVDA  +$110.60 (+1.11%)", out)
+        self.assertIn("Tue 23:30 SGT", out)
+        self.assertIn("15 min delayed", out)
+
+    def test_send_failure_never_raises(self):
+        import bot.notify as notify
+
+        def boom(*a, **k):
+            raise OSError("network down")
+
+        orig, notify._call = notify._call, boom
+        try:
+            n = TelegramNotifier("t", "c")
+            self.assertFalse(n.send("hi"))
+            self.assertEqual(n.failures, 1)
+        finally:
+            notify._call = orig
+
+    def test_from_env_needs_both_values(self):
+        old = {k: os.environ.pop(k, None) for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")}
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "x"
+            self.assertIsNone(TelegramNotifier.from_env())
+            os.environ["TELEGRAM_CHAT_ID"] = "1"
+            self.assertIsNotNone(TelegramNotifier.from_env())
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
 
 
 class MoomooTests(unittest.TestCase):

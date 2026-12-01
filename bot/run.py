@@ -70,10 +70,16 @@ def main(argv: list[str] | None = None) -> int:
         scorer = make_scorer(settings)
         max_rt = args.max_runtime_min
 
+    notifier = None
+    if not args.demo:
+        from .notify import TelegramNotifier
+
+        notifier = TelegramNotifier.from_env()
+    logging.info("Telegram alerts: %s", "on" if notifier else "off (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set)")
     logging.info("Prices: %s | scorer: %s | results: %s -> branch %s", provider.name,
                  getattr(scorer, "model", None) or scorer.name, data_dir, branch if args.publish else "(not published)")
     engine = Engine(settings, provider, scorer, Store(data_dir, publish_enabled=args.publish, branch=branch),
-                    tag="-demo" if args.demo else "", mirror=mirror)
+                    tag="-demo" if args.demo else "", mirror=mirror, notifier=notifier)
     try:
         result = engine.run(max_runtime_min=max_rt)
         logging.info("Run finished: %s", result)

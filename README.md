@@ -112,6 +112,23 @@ After that it runs by itself every weekday. It wakes about 90 min before the ope
 trades during the session, and grades everything at the close. Results appear on the dashboard within about
 5 minutes, because GitHub caches the data files.
 
+## Optional: Telegram alerts for every buy and sell
+
+The bot can message you on Telegram whenever it opens (buy / short) or closes (sell / cover) a simulated trade:
+symbol, shares, fill price, time in Singapore time (ET in brackets), the plan, the news, and the P&L on exit.
+In pre-market and after-hours the simulation runs 15 minutes behind, so those alerts arrive about 15 minutes after
+the trade time they show.
+
+1. In Telegram, open **@BotFather**, send `/newbot`, pick a name. It replies with a **bot token**.
+2. Open your new bot in Telegram and press **Start** (a bot can only message people who have started it).
+3. On your PC put `TELEGRAM_BOT_TOKEN=<the token>` in `.env`, then run `python -m bot.notify`.
+   It prints your `TELEGRAM_CHAT_ID`. Add that to `.env` too and run `python -m bot.notify` again: you should get a
+   test message.
+4. On GitHub add both as repository secrets: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. The next run picks them up
+   (the run log says `Telegram alerts: on`).
+
+Leave the secrets out and the bot runs as before without alerts. A failed alert never stops the simulation.
+
 ## Optional: desktop copy with moomoo prices (currently switched off)
 
 > The desktop copy is turned off; only the GitHub copy runs. Its Windows scheduled task was written for regular
@@ -182,6 +199,7 @@ view at `http://localhost:8765/docs/`.
 | `bot/engine.py` | the loop: picks, entry rules, exit rules, end-of-session grading |
 | `bot/sessions.py` | 20:00-to-20:00 ET sessions and their phases (overnight, pre-market, regular, after-hours) |
 | `bot/sim.py` | fill and P&L math with the ±$0.01 rule |
+| `bot/notify.py` | optional Telegram alerts, and `python -m bot.notify` to find your chat id |
 | `bot/demo.py` | synthetic market for offline testing |
 | `docs/index.html` | dashboard (single file, no build step) |
 | `.github/workflows/trader.yml` | the scheduler |

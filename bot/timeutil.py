@@ -64,3 +64,11 @@ def et_hhmm(dt_utc: datetime) -> str:
 
 def minutes_between(a: datetime, b: datetime) -> float:
     return (b - a).total_seconds() / 60.0
+
+
+SGT = timezone(timedelta(hours=8), "SGT")  # Singapore has no daylight saving
+
+
+def sgt_str(dt_utc: datetime) -> str:
+    """e.g. 'Tue 22:41 SGT'."""
+    return dt_utc.astimezone(SGT).strftime("%a %H:%M SGT")

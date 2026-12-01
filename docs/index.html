@@ -98,7 +98,7 @@ summary{cursor:pointer;font-weight:500}
   <div id="error"></div>
   <section class="kpis" id="kpis"></section>
 
-  <h2>Hot picks <span class="sub">stocks the news model has a strong call on right now (rise/fall chance by the 20:00 ET session end)</span></h2>
+  <h2>Hot picks <span class="sub">stocks the news model has a strong call on right now (rise/fall chance by the session end: 20:00 ET, 09:00 SGT, or 08:00 SGT during US summer time)</span></h2>
   <div id="picks"></div>
 
   <h2>Simulated trades <span class="sub">buy = price + $0.01, sell = price − $0.01 · decided live, never in hindsight</span></h2>
@@ -150,9 +150,12 @@ summary{cursor:pointer;font-weight:500}
   const get = p => getFrom(BASE, p);
 
   const etFmt = new Intl.DateTimeFormat("en-US", {timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", hour12: false});
-  const localFmt = new Intl.DateTimeFormat(undefined, {hour: "2-digit", minute: "2-digit", hour12: false});
+  // Singapore time first (no daylight saving), US Eastern time alongside
+  const sgFmt = new Intl.DateTimeFormat("en-GB", {timeZone: "Asia/Singapore", hour: "2-digit", minute: "2-digit", hour12: false});
+  const sgDayFmt = new Intl.DateTimeFormat("en-GB", {timeZone: "Asia/Singapore", weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false});
   const tET = iso => iso ? etFmt.format(new Date(iso)) + " ET" : "–";
-  const tBoth = iso => iso ? `${etFmt.format(new Date(iso))} ET <span class="muted small">(${localFmt.format(new Date(iso))} your time)</span>` : "–";
+  const tSG = iso => iso ? sgFmt.format(new Date(iso)) + " SGT" : "–";
+  const tBoth = iso => iso ? `${sgDayFmt.format(new Date(iso)).replace(",", "")} SGT <span class="muted small">(${etFmt.format(new Date(iso))} ET)</span>` : "–";
   const ago = iso => { const m = Math.round((Date.now() - new Date(iso)) / 60000); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : `${Math.round(m/60)} h ago`; };
 
   let index = null, current = null;
@@ -225,8 +228,8 @@ summary{cursor:pointer;font-weight:500}
       kpi("Prediction accuracy", s.prediction_accuracy == null ? "–" : s.prediction_accuracy + "%",
           d.finalized ? `${s.predictions_correct}/${s.predictions} calls right at session end` : `${s.predictions || 0} calls · graded at close`),
       d.session?.start
-        ? kpi("Session", `${tET(d.session.start).replace(" ET","")} → ${tET(d.session.end)}`,
-              `${d.session.half_day ? "half day · " : ""}${d.finalized ? "graded" : esc(d.status) + (d.price_feed ? " · " + esc(d.price_feed) : "")} · ${esc(d.scorer)}`)
+        ? kpi("Session", `${tSG(d.session.start).replace(" SGT","")} → ${tSG(d.session.end)}`,
+              `${tET(d.session.start).replace(" ET","")} → ${tET(d.session.end)} · ${d.session.half_day ? "half day · " : ""}${d.finalized ? "graded" : esc(d.status) + (d.price_feed ? " · " + esc(d.price_feed) : "")} · ${esc(d.scorer)}`)
         : kpi("Session", d.session?.close ? `${tET(d.session.open).replace(" ET","")}–${tET(d.session.close)}` : "–",
               `${d.session?.half_day ? "half day · " : ""}prices: ${esc(d.price_source || "alpaca")} · scorer: ${esc(d.scorer)}`),
     ].join("");
@@ -241,7 +244,7 @@ summary{cursor:pointer;font-weight:500}
         <td class="num">${p.confidence}%</td>
         <td class="num">${px(p.price)}</td>
         <td class="num ${cls(p.change_pct)}">${pct(p.change_pct)}</td>
-        <td class="headline">${esc(p.headline)}<div class="muted small">${esc(p.reason)} · ${tET(p.news_time)} · ${p.articles} article${p.articles>1?"s":""}</div></td>
+        <td class="headline">${esc(p.headline)}<div class="muted small">${esc(p.reason)} · ${tBoth(p.news_time)} · ${p.articles} article${p.articles>1?"s":""}</div></td>
         <td class="small">${esc(p.status)}</td></tr>`).join("")}</tbody></table></div>`
       : `<div class="empty">No strong calls yet. Picks appear when the news gives a ≥ 62% rise or fall chance.</div>`;
 
@@ -266,7 +269,7 @@ summary{cursor:pointer;font-weight:500}
     const sigs = (d.signals || []).slice(-40).reverse();
     $("news").innerHTML = sigs.length ? `<div class="tablewrap"><table>
       <thead><tr><th>Published</th><th>Stock</th><th>Call</th><th class="num">Rise chance</th><th>Impact</th><th>Headline / analysis</th></tr></thead>
-      <tbody>${sigs.map(s => `<tr><td class="small">${tET(s.published_at)}</td><td class="sym">${esc(s.symbol)}</td>
+      <tbody>${sigs.map(s => `<tr><td class="small">${tBoth(s.published_at)}</td><td class="sym">${esc(s.symbol)}</td>
         <td><span class="call ${s.p_up >= 50 ? "RISE" : "FALL"}">${s.p_up >= 50 ? "RISE" : "FALL"}</span></td>
         <td class="num">${s.p_up}%</td><td class="small">${esc(s.impact)}</td>
         <td class="headline">${esc(s.headline)}<div class="muted small">${esc(s.reason)}</div></td></tr>`).join("")}</tbody></table></div>`
@@ -275,7 +278,7 @@ summary{cursor:pointer;font-weight:500}
     // skips
     const sk = (d.skips || []).slice(-60).reverse();
     $("skips").innerHTML = sk.length ? `<div class="tablewrap"><table><thead><tr><th>Time</th><th>Stock</th><th>Reason</th></tr></thead>
-      <tbody>${sk.map(x => `<tr><td class="small">${tET(x.time)}</td><td class="sym">${esc(x.symbol)}</td><td class="small">${esc(x.why)}</td></tr>`).join("")}</tbody></table></div>`
+      <tbody>${sk.map(x => `<tr><td class="small">${tBoth(x.time)}</td><td class="sym">${esc(x.symbol)}</td><td class="small">${esc(x.why)}</td></tr>`).join("")}</tbody></table></div>`
       : `<div class="muted">Nothing skipped.</div>`;
 
     // history
@@ -293,6 +296,7 @@ summary{cursor:pointer;font-weight:500}
 
     const r = d.rules || {};
     $("rules").innerHTML = `<b>How the simulation decides</b><ul>
+      ${d.session?.start ? `<li><b>In Singapore time</b> this session runs ${tBoth(d.session.start)} → ${tBoth(d.session.end)}; pre-market from ${tSG(d.session.pre_open)}, regular hours ${tSG(d.session.open)}–${tSG(d.session.close)}. All times on this page are Singapore time (SGT), with US Eastern (ET) in brackets.</li>` : ""}
       <li><b>Hours:</b> each session runs 20:00 ET → 20:00 ET (17:00 on half days), Sunday evening to Friday evening: overnight 20:00–04:00 (live overnight prices), pre-market 04:00–09:30, regular 09:30–16:00 (live IEX prices), after-hours 16:00–20:00. The free data plan only has 15-minute-delayed prices for pre-market and after-hours, so in those hours the whole simulation runs 15 minutes behind: it only uses news and prices known at that moment and fills at that moment's price. When the last trade is stale (thin overnight markets) the price is the bid/ask midpoint.</li>
       <li><b>Analysis:</b> each new headline is scored by ${esc(d.scorer)} into a 1–99% chance the stock is higher at the session end than at news time; scores per stock are combined, newer and higher-impact news weighing more.</li>
       <li><b>Buy / short:</b> combined chance ≥ ${r.entry_confidence}% for RISE (long) or FALL (short), news ≤ ${r.fresh_news_min} min old, price not moving against the news over the last 5 min, not already up/down > 15% today, spread ≤ 1%, a trade or quote in the last 20 min, not in the first 5 min of the session or of the regular open, not in the last ${r.no_entry_before_close_min} min of the session. $${(r.position_usd||10000).toLocaleString()} per trade, max ${r.max_open_positions} at once, ${r.max_trades_per_day}/session, one trade per stock per session.</li>
@@ -328,7 +332,7 @@ summary{cursor:pointer;font-weight:500}
       ${t.entry_session ? `<div class="small muted">In: ${esc(t.entry_session)} (${esc(t.entry_feed || "")})${t.exit_session ? ` · out: ${esc(t.exit_session)} (${esc(t.exit_feed || "")})` : ""}</div>` : ""}
       <div class="chart" id="c-${esc(t.id)}"><div class="tip"></div></div>
       <div><div class="small muted" style="margin-bottom:2px">Why ${inW.toLowerCase()}</div><ul class="why">${(t.entry_reason || []).map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>
-      <div class="box"><b>Plan at entry:</b> stop ${px(plan.stop_price)} · break-even lock arms at ${px(plan.breakeven_arm_price)} · trailing arms at ${px(plan.trail_arm_price)} · target ${px(plan.target_price)} · out by ${tET(plan.latest_exit_time)}</div>
+      <div class="box"><b>Plan at entry:</b> stop ${px(plan.stop_price)} · break-even lock arms at ${px(plan.breakeven_arm_price)} · trailing arms at ${px(plan.trail_arm_price)} · target ${px(plan.target_price)} · out by ${tBoth(plan.latest_exit_time)}</div>
       ${t._open ? "" : `<div class="box"><b>Why ${outW.toLowerCase()}:</b> ${esc(t.exit_reason)}</div>`}
       ${t.mirror_entry || t.mirror_exit ? `<div class="small muted">${esc([t.mirror_entry, t.mirror_exit].filter(Boolean).join(" · "))}</div>` : ""}
       ${verdict}
@@ -357,8 +361,8 @@ summary{cursor:pointer;font-weight:500}
       <path d="${line}" fill="none" stroke="var(--series)" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
       ${mk}
       <line class="xh" y1="${P.t}" y2="${H - P.b}" stroke="var(--ink-3)" stroke-width="1" vector-effect="non-scaling-stroke" style="display:none"/>
-      <text x="${P.l}" y="${H - 3}" font-size="10" fill="var(--ink-3)">${tET(path[0][0])}</text>
-      <text x="${W - P.r}" y="${H - 3}" font-size="10" fill="var(--ink-3)" text-anchor="end">${tET(path[path.length - 1][0])}</text>
+      <text x="${P.l}" y="${H - 3}" font-size="10" fill="var(--ink-3)">${tSG(path[0][0])}</text>
+      <text x="${W - P.r}" y="${H - 3}" font-size="10" fill="var(--ink-3)" text-anchor="end">${tSG(path[path.length - 1][0])}</text>
     </svg>`);
     const svg = host.querySelector("svg"), tip = host.querySelector(".tip"), xh = svg.querySelector(".xh");
     svg.addEventListener("pointermove", e => {
@@ -366,7 +370,7 @@ summary{cursor:pointer;font-weight:500}
       let best = 0; xs.forEach((v, i) => { if (Math.abs(X(v) - vx) < Math.abs(X(xs[best]) - vx)) best = i; });
       xh.setAttribute("x1", X(xs[best])); xh.setAttribute("x2", X(xs[best])); xh.style.display = "";
       tip.style.display = "block"; tip.style.left = (X(xs[best]) / W * r.width) + "px"; tip.style.top = (Y(ys[best]) / H * r.height) + "px";
-      tip.textContent = `${tET(path[best][0])} · ${px(ys[best])}`;
+      tip.textContent = `${tSG(path[best][0])} · ${px(ys[best])}`;
     });
     svg.addEventListener("pointerleave", () => { tip.style.display = "none"; xh.style.display = "none"; });
   }
