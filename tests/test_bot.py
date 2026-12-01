@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import types
 import unittest
@@ -13,6 +14,28 @@ from bot.sessions import Session
 from bot.scorer import ClaudeScorer, LexiconScorer
 from bot.store import Store
 from bot.timeutil import et_hhmm, iso, parse_ts, to_et
+
+
+class ImportTests(unittest.TestCase):
+    def test_every_module_compiles(self):
+        import importlib
+        import pkgutil
+
+        import bot
+
+        for m in pkgutil.iter_modules(bot.__path__):
+            if m.name == "market_moomoo":
+                continue  # needs the optional moomoo package
+            importlib.import_module(f"bot.{m.name}")
+
+    def test_cli_demo_run_writes_continue_flag_on_time_cap(self):
+        from bot import run as run_mod
+
+        d = tempfile.mkdtemp()
+        flag = f"{d}/.continue"
+        self.assertEqual(run_mod.main(["--demo", "--demo-date", "2026-11-24", "--data-dir", d,
+                                       "--max-runtime-min", "30", "--continue-flag", flag]), 0)
+        self.assertTrue(os.path.exists(flag))
 
 
 class SimTests(unittest.TestCase):

@@ -49,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
         from .demo import DemoProvider
 
         provider = DemoProvider(args.demo_date, half_day=args.half_day, seed=args.seed)
-        scorer = LexiconScorer() if not settings.anthropic_key_present else make_scorer(settings)
+        scorer = LexiconScorer()  # demo headlines are synthetic: no need to spend Claude credit on them
         max_rt = args.max_runtime_min or 10_000
         settings.publish_every_min = 1e9  # virtual clock: publish once at the end only
     elif args.prices == "moomoo":
@@ -79,8 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         logging.info("Run finished: %s", result)
         if args.continue_flag and result == "continue":
             with open(args.continue_flag, "w", encoding="utf-8") as f:
-                f.write("continue
-")
+                f.write("continue\n")
     finally:
         if hasattr(provider, "shutdown"):
             provider.shutdown()
