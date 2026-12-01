@@ -233,6 +233,20 @@ class ExitRuleTests(unittest.TestCase):
         self.assertIn("End of session", e.day["trades"][0]["exit_reason"])
 
 
+class NewDayTests(unittest.TestCase):
+    def test_news_catch_up_is_capped_after_a_weekend(self):
+        store = Store(tempfile.mkdtemp())
+        e = Engine(Settings(), None, LexiconScorer(), store)
+        friday = e._new_day("2026-11-27", parse_ts("2026-11-27T20:00:00Z"))
+        friday["news_cursor"] = "2026-11-27T22:30:00Z"
+        monday_start = parse_ts("2026-11-30T01:00:00Z")  # Sun 20:00 ET
+        monday = e._new_day("2026-11-30", monday_start, prev=friday)
+        self.assertEqual(monday["news_cursor"], "2026-11-29T19:00:00Z")  # 6 h back, not Friday
+        tuesday = e._new_day("2026-12-01", parse_ts("2026-12-01T01:00:00Z"),
+                             prev=dict(monday, news_cursor="2026-12-01T00:58:00Z"))
+        self.assertEqual(tuesday["news_cursor"], "2026-12-01T00:58:00Z")  # back-to-back: continue exactly
+
+
 class MarketTimeTests(unittest.TestCase):
     def test_news_after_market_time_is_ignored(self):
         e = Engine(Settings(), None, LexiconScorer(), Store(tempfile.mkdtemp()))

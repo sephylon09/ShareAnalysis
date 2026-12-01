@@ -118,7 +118,12 @@ class Engine:
             latest = self.store.latest_day()
             prev = self.store.load_day(latest) if latest and latest != today + self.tag else None
         # continue reading news where the previous session stopped, and carry its last 3 h of signals over
-        cursor = prev["news_cursor"] if prev and prev.get("news_cursor") else iso(now - timedelta(hours=16))
+        # ...but never further back than 6 h (after a weekend or a gap, older news has no trading value and would
+        # only use up the day's Claude budget)
+        oldest = now - timedelta(hours=6)
+        cursor = prev["news_cursor"] if prev and prev.get("news_cursor") else iso(oldest)
+        if parse_ts(cursor) < oldest:
+            cursor = iso(oldest)
         carry = [sg for sg in (prev or {}).get("signals", [])
                  if parse_ts(sg["published_at"]) >= now - timedelta(hours=3)]
         return {
