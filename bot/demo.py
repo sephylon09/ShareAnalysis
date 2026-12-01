@@ -10,7 +10,8 @@ import random
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from .market import Article, Clock, HotSymbol, Quote
+from .market import Article, HotSymbol, Quote
+from .sessions import Session
 from .timeutil import et_offset
 
 STOCKS = {
@@ -57,22 +58,25 @@ class DemoProvider:
         def et(h, mi):
             return datetime(y, m, d, h, mi, tzinfo=timezone.utc) - off
 
-        self.open = et(9, 30)
-        self.close = et(13, 0) if half_day else et(16, 0)
-        self.now = et(8, 30)
+        del et, off
+        self.session = Session.from_calendar_row({
+            "date": today, "open": "09:30", "close": "13:00" if half_day else "16:00",
+            "session_open": "0400", "session_close": "1700" if half_day else "2000"})
+        self.open, self.close = self.session.open, self.session.close
+        self.now = self.session.start
         self.rng = random.Random(seed if seed is not None else y * 10000 + m * 100 + d)
         self.prev_close = {s: p for s, (_, p) in STOCKS.items()}
         self.price = dict(self.prev_close)
-        self.price_t = et(4, 0)
+        self.price_t = self.session.start - timedelta(minutes=30)
         self.events: list[_Event] = []
         self.articles: list[Article] = []
-        self._make_news(et(6, 0))
+        self._make_news(self.session.start - timedelta(hours=1))
 
     def _make_news(self, start: datetime) -> None:
         rng = self.rng
-        span = (self.close - timedelta(minutes=45) - start).total_seconds() / 60
+        span = (self.session.end - timedelta(minutes=45) - start).total_seconds() / 60
         syms = list(STOCKS)
-        for i in range(16):
+        for i in range(28):
             sym = rng.choice(syms)
             t = start + timedelta(minutes=rng.uniform(0, span))
             name = STOCKS[sym][0]
@@ -101,25 +105,23 @@ class DemoProvider:
             self.price_t += timedelta(minutes=1)
             in_session = self.open <= self.price_t <= self.close
             for s in self.price:
-                ret = self.rng.gauss(0, 0.0009 if in_session else 0.0002)
+                ret = self.rng.gauss(0, 0.0009 if in_session else 0.0004)
                 for e in self.events:
                     if e.sym == s and e.t <= self.price_t <= e.t + timedelta(minutes=e.duration):
                         ret += e.direction * (e.pct / 100) / e.duration
                 self.price[s] = round(self.price[s] * math.exp(ret), 2)
 
     # ------------------------------------------------------------------ provider API
-    def clock(self) -> Clock:
-        is_open = self.open <= self.now < self.close
-        if self.now < self.open:
-            nxt_open = self.open
-        else:
-            nxt_open = self.open + timedelta(days=1)
-        return Clock(self.now, is_open, nxt_open, self.close if self.now < self.close else self.close + timedelta(days=1))
+    def sessions(self, around: datetime) -> list[Session]:
+        return [self.session]
+
+    def price_mode(self, phase: str) -> tuple[str, int]:
+        return "demo", 0
 
     def news(self, since: datetime, limit_pages: int = 5) -> list[Article]:
         return [Article(**vars(a)) for a in self.articles if since <= a.created_at <= self.now]
 
-    def snapshots(self, symbols: list[str]) -> dict[str, Quote]:
+    def snapshots(self, symbols: list[str], feed: str | None = None) -> dict[str, Quote]:
         self._advance_prices()
         out = {}
         for s in symbols:

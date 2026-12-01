@@ -8,10 +8,11 @@ from bot import sim
 from bot.config import Settings
 from bot.demo import DemoProvider
 from bot.engine import Engine
-from bot.market import Article, Clock, Quote
+from bot.market import Article, Quote
+from bot.sessions import Session
 from bot.scorer import ClaudeScorer, LexiconScorer
 from bot.store import Store
-from bot.timeutil import et_hhmm, parse_ts, to_et
+from bot.timeutil import et_hhmm, iso, parse_ts, to_et
 
 
 class SimTests(unittest.TestCase):
@@ -104,7 +105,7 @@ class EngineNewsTests(unittest.TestCase):
             self.output_tokens = 0
             self.seen = []
 
-        def score(self, articles, quotes, names=None):
+        def score(self, articles, quotes, names=None, context=None):
             self.input_tokens += 100
             self.output_tokens += 10
             self.seen.append((articles, names))
@@ -135,65 +136,122 @@ class EngineNewsTests(unittest.TestCase):
         self.assertEqual([a.symbols for a in kept], [["AAPL"]])
 
 
+def _sess(date="2026-11-27", close="16:00", end="2000"):
+    return Session.from_calendar_row({"date": date, "open": "09:30", "close": close,
+                                      "session_open": "0400", "session_close": end})
+
+
+class SessionTests(unittest.TestCase):
+    def test_session_spans_8pm_to_8pm_et(self):
+        s = _sess("2026-12-01")  # EST: ET = UTC-5
+        self.assertEqual(iso(s.start), "2026-12-01T01:00:00Z")  # Mon 20:00 ET
+        self.assertEqual(iso(s.pre_open), "2026-12-01T09:00:00Z")
+        self.assertEqual(iso(s.open), "2026-12-01T14:30:00Z")
+        self.assertEqual(iso(s.end), "2026-12-02T01:00:00Z")  # Tue 20:00 ET
+        self.assertEqual(s.phase(parse_ts("2026-12-01T03:00:00Z")), "overnight")
+        self.assertEqual(s.phase(parse_ts("2026-12-01T12:00:00Z")), "pre-market")
+        self.assertEqual(s.phase(parse_ts("2026-12-01T15:00:00Z")), "regular")
+        self.assertEqual(s.phase(parse_ts("2026-12-01T22:00:00Z")), "after-hours")
+        self.assertEqual(s.phase(parse_ts("2026-12-02T01:00:00Z")), "closed")
+
+    def test_summer_time_and_half_day(self):
+        s = _sess("2026-07-01")  # EDT: ET = UTC-4
+        self.assertEqual(iso(s.open), "2026-07-01T13:30:00Z")
+        h = _sess("2026-11-27", close="13:00", end="1700")
+        self.assertTrue(h.half_day)
+        self.assertEqual(iso(h.end), "2026-11-27T22:00:00Z")
+
+
 class ExitRuleTests(unittest.TestCase):
     def _engine(self):
         s = Settings()
         e = Engine(s, None, LexiconScorer(), Store(tempfile.mkdtemp()))
         now = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)
         e.day = e._new_day("2026-11-27", now)
-        e.day["session"] = {"open": "2026-11-27T14:30:00Z", "close": "2026-11-27T21:00:00Z", "half_day": False}
-        clk = Clock(now, True, now + timedelta(days=1), parse_ts("2026-11-27T21:00:00Z"))
-        return e, now, clk
+        sess = _sess()
+        e.day["session"] = sess.to_dict()
+        return e, now, sess
 
     def _pos(self, side="LONG", entry=100.01, peak=0.0):
         return {"id": "t", "symbol": "X", "side": side, "shares": 100, "entry_time": "2026-11-27T14:40:00Z",
                 "entry_market_price": 100.0, "entry_price": entry, "peak_pnl_pct": peak}
 
     def test_stop_loss(self):
-        e, now, clk = self._engine()
+        e, now, sess = self._engine()
         e.day["positions"] = [self._pos()]
         e.quotes = {"X": Quote("X", 98.3)}
-        e._manage_exits(now, clk, {})
+        e._manage_exits(now, sess, {})
         self.assertEqual(len(e.day["trades"]), 1)
         self.assertIn("Stop-loss", e.day["trades"][0]["exit_reason"])
 
     def test_breakeven_protection_never_lets_winner_become_loser(self):
-        e, now, clk = self._engine()
+        e, now, sess = self._engine()
         e.day["positions"] = [self._pos(peak=1.0)]
         e.quotes = {"X": Quote("X", 100.08)}
-        e._manage_exits(now, clk, {})
+        e._manage_exits(now, sess, {})
         t = e.day["trades"][0]
         self.assertIn("Break-even", t["exit_reason"])
         self.assertGreaterEqual(t["pnl_usd"], 0)
 
     def test_holds_when_nothing_triggers(self):
-        e, now, clk = self._engine()
+        e, now, sess = self._engine()
         e.day["positions"] = [self._pos()]
         e.quotes = {"X": Quote("X", 100.3)}
-        e._manage_exits(now, clk, {})
+        e._manage_exits(now, sess, {})
         self.assertEqual(len(e.day["positions"]), 1)
 
-    def test_end_of_day_flat(self):
-        e, now, clk = self._engine()
-        late = parse_ts("2026-11-27T20:52:00Z")
-        e.day["positions"] = [dict(self._pos(), entry_time="2026-11-27T20:20:00Z")]
+    def test_flat_before_session_end_at_8pm_et(self):
+        e, now, sess = self._engine()
+        e.day["positions"] = [dict(self._pos(), entry_time="2026-11-28T00:30:00Z")]
         e.quotes = {"X": Quote("X", 100.3)}
-        e._manage_exits(late, clk, {})
-        self.assertIn("End of day", e.day["trades"][0]["exit_reason"])
+        e._manage_exits(parse_ts("2026-11-28T00:45:00Z"), sess, {})  # 19:45 ET: still open
+        self.assertEqual(len(e.day["positions"]), 1)
+        e._manage_exits(parse_ts("2026-11-28T00:52:00Z"), sess, {})  # 19:52 ET: 8 min left
+        self.assertIn("End of session", e.day["trades"][0]["exit_reason"])
+
+
+class MarketTimeTests(unittest.TestCase):
+    def test_news_after_market_time_is_ignored(self):
+        e = Engine(Settings(), None, LexiconScorer(), Store(tempfile.mkdtemp()))
+        now = parse_ts("2026-12-01T12:00:00Z")
+        e.day = e._new_day("2026-12-01", now)
+        e.day["signals"] = [
+            {"symbol": "A", "p_up": 90, "impact": "high", "published_at": "2026-12-01T11:50:00Z", "headline": "old"},
+            {"symbol": "B", "p_up": 90, "impact": "high", "published_at": "2026-12-01T12:05:00Z", "headline": "future"},
+        ]
+        agg = e.aggregate(now)
+        self.assertIn("A", agg)
+        self.assertNotIn("B", agg)  # published after market time: must not be known yet
+
+    def test_illiquid_overnight_quote_is_skipped(self):
+        e = Engine(Settings(), None, LexiconScorer(), Store(tempfile.mkdtemp()))
+        sess = _sess("2026-12-01")
+        now = parse_ts("2026-12-01T05:00:00Z")  # 00:00 ET overnight
+        e.day = e._new_day("2026-12-01", now)
+        e.day["session"] = sess.to_dict()
+        e.quotes = {"A": Quote("A", 50.0, ts=parse_ts("2026-12-01T04:00:00Z"))}  # last trade 1 h ago
+        for i in range(5):
+            e.history["A"].append((now - timedelta(minutes=5 - i), 50.0))
+        agg = {"A": {"p_up": 90.0, "n": 1, "latest": now - timedelta(minutes=2), "top": {"headline": "x"}}}
+        e._consider_entries(now, sess, agg)
+        self.assertEqual(e.day["positions"], [])
+        self.assertIn("too illiquid", e.day["skips"][-1]["why"])
 
 
 class DemoDayTest(unittest.TestCase):
-    def test_full_demo_day_runs_and_grades(self):
+    def test_full_demo_session_runs_and_grades(self):
         d = tempfile.mkdtemp()
         s = Settings()
+        s.poll_seconds = 180  # 3-minute steps keep the 24 h demo session quick
+        s.publish_every_min = 1e9
         e = Engine(s, DemoProvider("2026-11-24", seed=3), LexiconScorer(), Store(d), tag="-demo")
-        e.run(max_runtime_min=10_000)
+        e.run(max_runtime_min=100_000)
         day = json.loads(open(f"{d}/days/2026-11-24-demo.json", encoding="utf-8").read())
         self.assertTrue(day["finalized"])
         self.assertEqual(day["positions"], [])
         for t in day["trades"]:
             self.assertIn("exit_reason", t)
-            self.assertLessEqual(parse_ts(t["exit_time"]), parse_ts(day["session"]["close"]))
+            self.assertLessEqual(parse_ts(t["exit_time"]), parse_ts(day["session"]["end"]))
             self.assertIn("call_correct_at_close", t)
         self.assertTrue(all(p["correct"] is not None for p in day["predictions"]))
         idx = json.loads(open(f"{d}/index.json", encoding="utf-8").read())

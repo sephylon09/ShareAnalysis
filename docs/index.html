@@ -38,7 +38,8 @@ select,button{font:inherit;color:var(--ink);background:var(--card);border:1px so
 button{cursor:pointer}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:var(--chip);font-size:12.5px;color:var(--ink-2)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ink-3)}
-.pill.open .dot{background:var(--good-mark)} .pill.premarket .dot{background:var(--warn)}
+.pill.open .dot,.pill.regular .dot{background:var(--good-mark)}
+.pill.premarket .dot,.pill.pre-market .dot,.pill.overnight .dot,.pill.after-hours .dot{background:var(--warn)}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
 .kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
 .kpi .label{font-size:12px;color:var(--ink-2)}
@@ -97,13 +98,13 @@ summary{cursor:pointer;font-weight:500}
   <div id="error"></div>
   <section class="kpis" id="kpis"></section>
 
-  <h2>Hot picks <span class="sub">stocks the news model has a strong call on right now (rise/fall chance at today's close)</span></h2>
+  <h2>Hot picks <span class="sub">stocks the news model has a strong call on right now (rise/fall chance by the 20:00 ET session end)</span></h2>
   <div id="picks"></div>
 
   <h2>Simulated trades <span class="sub">buy = price + $0.01, sell = price − $0.01 · decided live, never in hindsight</span></h2>
   <div id="trades"></div>
 
-  <h2>Prediction log <span class="sub">every strong call, graded against the closing price</span></h2>
+  <h2>Prediction log <span class="sub">every strong call, graded against the session-end price</span></h2>
   <div id="preds"></div>
 
   <h2>Scored news <span class="sub">latest analysed headlines</span></h2>
@@ -198,7 +199,10 @@ summary{cursor:pointer;font-weight:500}
   function setStatus(latest) {
     const el = $("status");
     const st = latest?.status || "unknown";
-    const label = {open: "Market open · bot running", premarket: "Pre-market · analysing news", closed: "Market closed"}[st] || st;
+    const label = {open: "Market open · bot running", premarket: "Pre-market · analysing news",
+      overnight: "Overnight session · bot trading", "pre-market": "Pre-market · bot trading (15 min behind)",
+      regular: "Regular hours · bot trading", "after-hours": "After-hours · bot trading (15 min behind)",
+      closed: "No session · weekend or holiday"}[st] || st;
     el.className = "pill " + st;
     el.innerHTML = `<span class="dot"></span><span>${label}${latest?.updated_at ? " · updated " + ago(latest.updated_at) : ""}</span>`;
   }
@@ -219,9 +223,12 @@ summary{cursor:pointer;font-weight:500}
       kpi("Open positions", open.length, open.length ? `unrealised ${money(s.open_pnl_usd)}` : "none", cls(s.open_pnl_usd)),
       kpi("Win rate", s.win_rate == null ? "–" : s.win_rate + "%", `${s.wins || 0} won · ${s.losses || 0} lost`),
       kpi("Prediction accuracy", s.prediction_accuracy == null ? "–" : s.prediction_accuracy + "%",
-          d.finalized ? `${s.predictions_correct}/${s.predictions} calls right at close` : `${s.predictions || 0} calls · graded at close`),
-      kpi("Session", d.session?.close ? `${tET(d.session.open).replace(" ET","")}–${tET(d.session.close)}` : "–",
-          `${d.session?.half_day ? "half day · " : ""}prices: ${esc(d.price_source || "alpaca")} · scorer: ${esc(d.scorer)}`),
+          d.finalized ? `${s.predictions_correct}/${s.predictions} calls right at session end` : `${s.predictions || 0} calls · graded at close`),
+      d.session?.start
+        ? kpi("Session", `${tET(d.session.start).replace(" ET","")} → ${tET(d.session.end)}`,
+              `${d.session.half_day ? "half day · " : ""}${d.finalized ? "graded" : esc(d.status) + (d.price_feed ? " · " + esc(d.price_feed) : "")} · ${esc(d.scorer)}`)
+        : kpi("Session", d.session?.close ? `${tET(d.session.open).replace(" ET","")}–${tET(d.session.close)}` : "–",
+              `${d.session?.half_day ? "half day · " : ""}prices: ${esc(d.price_source || "alpaca")} · scorer: ${esc(d.scorer)}`),
     ].join("");
 
     // picks
@@ -248,7 +255,7 @@ summary{cursor:pointer;font-weight:500}
     const preds = (d.predictions || []).slice().reverse();
     $("preds").innerHTML = preds.length ? `<div class="tablewrap"><table>
       <thead><tr><th>Time</th><th>Stock</th><th>Call</th><th class="num">Chance</th><th class="num">Price then</th><th class="num">Close</th><th class="num">Move</th><th>Result</th><th>Headline</th></tr></thead>
-      <tbody>${preds.map(p => `<tr><td class="small">${tBoth(p.time)}${p.session === "premarket" ? '<div class="muted small">pre-market</div>' : ""}</td>
+      <tbody>${preds.map(p => `<tr><td class="small">${tBoth(p.time)}${p.session && p.session !== "open" && p.session !== "regular" ? `<div class="muted small">${esc(p.session === "premarket" ? "pre-market" : p.session)}</div>` : ""}</td>
         <td class="sym">${esc(p.symbol)}</td><td><span class="call ${p.call}">${p.call}</span></td><td class="num">${p.confidence}%</td>
         <td class="num">${px(p.price)}</td><td class="num">${px(p.close_price)}</td><td class="num ${cls(p.move_pct)}">${pct(p.move_pct)}</td>
         <td>${p.correct == null ? '<span class="muted">pending</span>' : p.correct ? '<span class="pos">✔ right</span>' : '<span class="neg">✘ wrong</span>'}</td>
@@ -286,10 +293,11 @@ summary{cursor:pointer;font-weight:500}
 
     const r = d.rules || {};
     $("rules").innerHTML = `<b>How the simulation decides</b><ul>
-      <li><b>Analysis:</b> each new headline is scored by ${esc(d.scorer)} into a 1–99% chance the stock closes above its price at news time; scores per stock are combined, newer and higher-impact news weighing more.</li>
-      <li><b>Buy / short:</b> combined chance ≥ ${r.entry_confidence}% for RISE (long) or FALL (short), news ≤ ${r.fresh_news_min} min old (or overnight news in the first hour), price not moving against the news over the last 5 min, not already up/down > 15% today, not in the first 5 or last ${r.no_entry_before_close_min} min. $${(r.position_usd||10000).toLocaleString()} per trade, max ${r.max_open_positions} at once, ${r.max_trades_per_day}/day, one trade per stock per day.</li>
-      <li><b>Sell / cover (checked every minute with the live price):</b> stop-loss at −${r.stop_loss_pct}% · once up +${r.breakeven_trigger_pct}%, exit if it falls back to break-even (a winner never becomes a loser) · once up +${r.trail_trigger_pct}%, trailing stop ${r.trail_pct}% below the peak · take-profit +${r.take_profit_pct}% · exit if new news flips the call · exit ${r.force_exit_before_close_min} min before the close (never held overnight).</li>
-      <li><b>Fills:</b> buy at last price + $${r.slippage ?? 0.01}, sell at last price − $${r.slippage ?? 0.01} (short: the reverse). P&L includes this.</li>
+      <li><b>Hours:</b> each session runs 20:00 ET → 20:00 ET (17:00 on half days), Sunday evening to Friday evening: overnight 20:00–04:00 (live overnight prices), pre-market 04:00–09:30, regular 09:30–16:00 (live IEX prices), after-hours 16:00–20:00. The free data plan only has 15-minute-delayed prices for pre-market and after-hours, so in those hours the whole simulation runs 15 minutes behind: it only uses news and prices known at that moment and fills at that moment's price. When the last trade is stale (thin overnight markets) the price is the bid/ask midpoint.</li>
+      <li><b>Analysis:</b> each new headline is scored by ${esc(d.scorer)} into a 1–99% chance the stock is higher at the session end than at news time; scores per stock are combined, newer and higher-impact news weighing more.</li>
+      <li><b>Buy / short:</b> combined chance ≥ ${r.entry_confidence}% for RISE (long) or FALL (short), news ≤ ${r.fresh_news_min} min old, price not moving against the news over the last 5 min, not already up/down > 15% today, spread ≤ 1%, a trade or quote in the last 20 min, not in the first 5 min of the session or of the regular open, not in the last ${r.no_entry_before_close_min} min of the session. $${(r.position_usd||10000).toLocaleString()} per trade, max ${r.max_open_positions} at once, ${r.max_trades_per_day}/session, one trade per stock per session.</li>
+      <li><b>Sell / cover (checked every minute):</b> stop-loss at −${r.stop_loss_pct}% · once up +${r.breakeven_trigger_pct}%, exit if it falls back to break-even (a winner never becomes a loser) · once up +${r.trail_trigger_pct}%, trailing stop ${r.trail_pct}% below the peak · take-profit +${r.take_profit_pct}% · exit if new news flips the call · exit ${r.force_exit_before_close_min} min before the session end, so every trade is graded within its session.</li>
+      <li><b>Fills:</b> buy at price + $${r.slippage ?? 0.01}, sell at price − $${r.slippage ?? 0.01} (short: the reverse). P&L includes this.</li>
       <li>Simulation for learning only. Not investment advice; past simulated results don't predict real results.</li></ul>`;
   }
 
@@ -303,10 +311,10 @@ summary{cursor:pointer;font-weight:500}
     if (!t._open && t.close_price != null) {
       const saved = t.pnl_pct - t.hold_to_close_pnl_pct;
       verdict = `<div class="verdict box">
-        <span>Close: <b>${px(t.close_price)}</b></span>
-        <span>Call at close: ${t.call_correct_at_close ? '<span class="pos">✔ right direction</span>' : '<span class="neg">✘ wrong direction</span>'}</span>
+        <span>Session end price: <b>${px(t.close_price)}</b></span>
+        <span>Call at session end: ${t.call_correct_at_close ? '<span class="pos">✔ right direction</span>' : '<span class="neg">✘ wrong direction</span>'}</span>
         <span>Went as planned: ${t.went_as_planned ? '<span class="pos">✔ profit</span>' : '<span class="neg">✘ no</span>'}</span>
-        <span>Holding to close would be ${pct(t.hold_to_close_pnl_pct)} → our exit ${saved >= 0 ? "did better by" : "did worse by"} ${Math.abs(saved).toFixed(2)} pts</span></div>`;
+        <span>Holding to the session end would be ${pct(t.hold_to_close_pnl_pct)} → our exit ${saved >= 0 ? "did better by" : "did worse by"} ${Math.abs(saved).toFixed(2)} pts</span></div>`;
     }
     return `<article class="trade">
       <div class="top"><div><span class="sym">${esc(t.symbol)}</span> <span class="call ${t.side}">${t.side}</span>
@@ -317,6 +325,7 @@ summary{cursor:pointer;font-weight:500}
         ${t._open ? `<b>Now</b><span>${px(t.last_price)} · peak ${pct(t.peak_pnl_pct)}</span>`
           : `<b>${outW}</b><span>${tBoth(t.exit_time)} @ <b>${px(t.exit_price)}</b> <span class="muted small">(market ${px(t.exit_market_price)} ${long ? "−" : "+"} $0.01 · held ${Math.round(t.held_min)} min)</span></span>`}
       </div>
+      ${t.entry_session ? `<div class="small muted">In: ${esc(t.entry_session)} (${esc(t.entry_feed || "")})${t.exit_session ? ` · out: ${esc(t.exit_session)} (${esc(t.exit_feed || "")})` : ""}</div>` : ""}
       <div class="chart" id="c-${esc(t.id)}"><div class="tip"></div></div>
       <div><div class="small muted" style="margin-bottom:2px">Why ${inW.toLowerCase()}</div><ul class="why">${(t.entry_reason || []).map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>
       <div class="box"><b>Plan at entry:</b> stop ${px(plan.stop_price)} · break-even lock arms at ${px(plan.breakeven_arm_price)} · trailing arms at ${px(plan.trail_arm_price)} · target ${px(plan.target_price)} · out by ${tET(plan.latest_exit_time)}</div>

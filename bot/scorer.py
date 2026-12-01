@@ -70,7 +70,7 @@ class LexiconScorer:
     name = "keywords"
 
     def score(self, articles: list[Article], quotes: dict[str, Quote],
-              names: dict[str, str] | None = None) -> list[Signal]:
+              names: dict[str, str] | None = None, context: dict | None = None) -> list[Signal]:
         out: list[Signal] = []
         for a in articles:
             text = f"{a.headline}. {a.summary}".lower()
@@ -101,12 +101,14 @@ class LexiconScorer:
 
 
 # --------------------------------------------------------------------------- claude
-SYSTEM_PROMPT = """You are an intraday US-equities news analyst for a paper-trading simulation.
-For each news article you receive, decide how it is likely to move each listed ticker it materially concerns,
-for the rest of TODAY's regular session.
+SYSTEM_PROMPT = """You are a US-equities news analyst for a paper-trading simulation that trades around the clock
+(overnight 8pm-4am ET, pre-market 4-9:30am, regular 9:30am-4pm, after-hours 4-8pm). Each trading session ends at
+8pm ET (5pm ET on half days). The input gives the current ET time, the session phase and the session end time.
+For each news article, decide how it is likely to move each listed ticker it materially concerns before the
+session ends.
 
 For every (article, ticker) pair that the article is really about, output:
-- p_up: integer 1-99 = probability the ticker's price at today's 4pm ET close will be ABOVE its current price
+- p_up: integer 1-99 = probability the ticker's price at the session end will be ABOVE its current price
   (given). 50 = no edge. Be calibrated: routine news, opinion pieces, recaps of moves that already happened, and
   "stocks to watch" lists should stay near 50 (45-55). Reserve <=25 or >=75 for clear, material, NEW information
   (earnings beat/miss with guidance change, M&A, FDA decisions, major contracts, analyst actions from major banks,
@@ -165,7 +167,8 @@ class ClaudeScorer:
         self.input_tokens = 0
         self.output_tokens = 0
 
-    def _payload(self, batch: list[Article], quotes: dict[str, Quote], names: dict[str, str] | None = None) -> str:
+    def _payload(self, batch: list[Article], quotes: dict[str, Quote], names: dict[str, str] | None = None,
+                 context: dict | None = None) -> str:
         names = names or {}
         rows = []
         for a in batch:
@@ -188,6 +191,10 @@ class ClaudeScorer:
                     "source": a.source,
                     "tickers": tickers,
                 })
+        if not rows:
+            return "[]"
+        if context:
+            return json.dumps({**context, "articles": rows}, ensure_ascii=False)
         return json.dumps(rows, ensure_ascii=False)
 
     def _call(self, content: str):
@@ -208,11 +215,11 @@ class ClaudeScorer:
         return self.client.messages.create(**kwargs)
 
     def score(self, articles: list[Article], quotes: dict[str, Quote],
-              names: dict[str, str] | None = None) -> list[Signal]:
+              names: dict[str, str] | None = None, context: dict | None = None) -> list[Signal]:
         out: list[Signal] = []
         for i in range(0, len(articles), self.batch_size):
             batch = articles[i : i + self.batch_size]
-            content = self._payload(batch, quotes, names)
+            content = self._payload(batch, quotes, names, context)
             if content == "[]":
                 continue
             try:

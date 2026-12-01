@@ -7,10 +7,11 @@ from datetime import datetime, timedelta
 
 from . import sim
 from .config import Settings
-from .market import Article, Clock, Quote
+from .market import Article, Quote
 from .scorer import IMPACT_WEIGHT, LexiconScorer, Signal
+from .sessions import FEED_LABELS, Session
 from .store import Store
-from .timeutil import et_date, et_hhmm, iso, minutes_between, parse_ts
+from .timeutil import et_hhmm, iso, minutes_between, parse_ts
 
 log = logging.getLogger(__name__)
 
@@ -42,35 +43,54 @@ class Engine:
         self.quotes: dict[str, Quote] = {}
 
     # ================================================================== lifecycle
+    GRACE = timedelta(minutes=20)  # after a session ends, delayed prices still need ~15 min to catch up
+
+    def _is_finalized(self, sess: Session) -> bool:
+        if self.day and self.day["date"] == sess.date:
+            return bool(self.day.get("finalized"))
+        d = self.store.load_day(sess.date + self.tag)
+        return bool(d and d.get("finalized"))
+
     def run(self, max_runtime_min: float | None = None) -> None:
+        """Loop until there's no session to work on (weekend / holiday) or the runtime cap is reached.
+
+        In 15-min-delayed phases the whole simulation runs 15 minutes behind the wall clock ("market time"):
+        every decision uses only news and prices known at that market time, and fills at that time's price.
+        """
         max_runtime_min = max_runtime_min or self.s.max_runtime_min
         started = self.p.wall_now()
+        last_now: datetime | None = None
         while True:
-            clk = self.p.clock()
-            now = clk.now
-            if clk.is_open:
-                self._ensure_day(now, clk.next_close, session_open=None)
-                self.cycle(clk, trading=True)
-            else:
-                mins_to_open = minutes_between(now, clk.next_open)
-                today = et_date(now)
-                existing = self.store.load_day(today + self.tag) if self.day is None else self.day
-                if existing and existing.get("session", {}).get("close") and not existing.get("finalized") \
-                        and now >= parse_ts(existing["session"]["close"]):
-                    self.day = existing
-                    self.finalize(now)
-                    self.publish(force=True)
-                    log.info("Session finished and graded. Exiting.")
-                    return
-                if mins_to_open <= self.s.premarket_window_min and et_date(clk.next_open) == today:
-                    self._ensure_day(now, None, session_open=clk.next_open)
-                    self.cycle(clk, trading=False)
-                else:
-                    log.info("Market closed; next open %s (%.0f min away). Nothing to do.", iso(clk.next_open), mins_to_open)
-                    self.store.write_latest({"status": "closed", "updated_at": iso(now), "next_open": iso(clk.next_open),
-                                             "day": self.store.latest_day()})
-                    self.publish(force=True)
-                    return
+            wall = self.p.wall_now()
+            sessions = self.p.sessions(wall)
+            active = next((s for s in sessions if s.start <= wall < s.end + self.GRACE and not self._is_finalized(s)),
+                          None)
+            if active is None:
+                nxt = next((s for s in sessions if s.start > wall), None)
+                if nxt and nxt.start - wall <= timedelta(minutes=30):
+                    self.p.sleep(min(self.s.poll_seconds, max(1.0, (nxt.start - wall).total_seconds())))
+                    continue
+                log.info("No trading session now; next starts %s. Nothing to do.", iso(nxt.start) if nxt else "?")
+                self.store.write_latest({"status": "closed", "updated_at": iso(wall),
+                                         "next_start": iso(nxt.start) if nxt else None, "day": self.store.latest_day()})
+                self.publish(force=True)
+                return
+            phase = active.phase(wall)
+            feed, delay = self.p.price_mode(phase if phase != "closed" else "after-hours")
+            now = wall - timedelta(minutes=delay)
+            if now >= active.end:
+                self._ensure_day(active, now)
+                self.finalize(now)
+                self.publish(force=True)
+                log.info("Session %s finished and graded.", active.date)
+                continue
+            if now < active.start or (last_now and now <= last_now):
+                # switching to a delayed feed moves market time back 15 min: wait until it passes where we were
+                self.p.sleep(self.s.poll_seconds)
+                continue
+            self._ensure_day(active, now)
+            self.cycle(now, active, feed, delay)
+            last_now = now
             if minutes_between(started, self.p.wall_now()) >= max_runtime_min:
                 log.info("Max runtime reached; saving and handing over to the next scheduled run.")
                 self.save()
@@ -78,42 +98,34 @@ class Engine:
                 return
             self.p.sleep(self.s.poll_seconds)
 
-    def _ensure_day(self, now: datetime, session_close: datetime | None, session_open: datetime | None) -> None:
-        today = et_date(now)
-        if self.day is None or self.day["date"] != today:
-            self.day = self.store.load_day(today + self.tag) or self._new_day(today, now)
-        sess = self.day["session"]
-        if session_close is not None and not sess.get("close"):
-            sess["close"] = iso(session_close)
-            sess["half_day"] = et_hhmm(session_close) < "16:00"
-        if session_open is not None and not sess.get("open"):
-            sess["open"] = iso(session_open)
-        if session_close is not None and not sess.get("open"):
-            # bot started after the open: assume the regular 9:30 ET open
-            sess["open"] = iso(self._et_930(now))
+    def _ensure_day(self, sess: Session, now: datetime) -> None:
+        if self.day is None or self.day["date"] != sess.date:
+            prev = self.day
+            self.day = self.store.load_day(sess.date + self.tag) or self._new_day(sess.date, now, prev)
+        self.day["session"] = sess.to_dict()
 
-    @staticmethod
-    def _et_930(now: datetime) -> datetime:
-        from .timeutil import et_offset
-        local = now + et_offset(now)
-        local_930 = local.replace(hour=9, minute=30, second=0, microsecond=0)
-        return local_930 - et_offset(now)
-
-    def _new_day(self, today: str, now: datetime) -> dict:
+    def _new_day(self, today: str, now: datetime, prev: dict | None = None) -> dict:
+        if prev is None:
+            latest = self.store.latest_day()
+            prev = self.store.load_day(latest) if latest and latest != today + self.tag else None
+        # continue reading news where the previous session stopped, and carry its last 3 h of signals over
+        cursor = prev["news_cursor"] if prev and prev.get("news_cursor") else iso(now - timedelta(hours=16))
+        carry = [sg for sg in (prev or {}).get("signals", [])
+                 if parse_ts(sg["published_at"]) >= now - timedelta(hours=3)]
         return {
             "id": today + self.tag,
             "date": today,
             "demo": bool(self.tag),
             "price_source": getattr(self.p, "name", "unknown"),
             "created_at": iso(now),
-            "session": {"open": None, "close": None, "half_day": False},
-            "status": "premarket",
+            "session": {},
+            "status": "overnight",
             "scorer": getattr(self.scorer, "name", "keywords") if not hasattr(self.scorer, "model")
                       else f"claude ({self.scorer.model})",
             "rules": self._rules_dict(),
-            "news_cursor": iso(now - timedelta(hours=16)),  # pick up overnight news on the first run
-            "seen_article_ids": [],
-            "signals": [],
+            "news_cursor": cursor,
+            "seen_article_ids": list((prev or {}).get("seen_article_ids", []))[-1500:],
+            "signals": carry,
             "predictions": [],
             "picks": [],
             "positions": [],
@@ -138,10 +150,13 @@ class Engine:
         }
 
     # ================================================================== one loop
-    def cycle(self, clk: Clock, trading: bool) -> None:
-        now = clk.now
+    def cycle(self, now: datetime, sess: Session, feed: str, delay: int = 0) -> None:
+        """One minute of simulation at market time `now` (= wall clock minus `delay` minutes)."""
         d = self.day
-        d["status"] = "open" if trading else "premarket"
+        d["status"] = sess.phase(now)
+        d["price_feed"] = FEED_LABELS.get(feed, feed)
+        d["delay_min"] = delay
+        self.feed_label = d["price_feed"]
         if hasattr(self.p, "company_names"):
             self.names = self.p.company_names()
         self._refresh_hot(now)
@@ -149,20 +164,19 @@ class Engine:
         tracked = set(self.s.watchlist) | set(self.hot) | {p["symbol"] for p in d["positions"]}
         tracked |= {sig["symbol"] for sig in d["signals"][-300:]}
         news_syms = {s for a in articles for s in a.symbols}
-        self.quotes = self.p.snapshots(sorted(tracked | news_syms))
+        self.quotes = self.p.snapshots(sorted(tracked | news_syms), feed)
         for sym, q in self.quotes.items():
             self.history[sym].append((now, q.price))
-            if trading:
-                d["last_prices"][sym] = [iso(now), q.price]
-        self._score(articles, now)
+            d["last_prices"][sym] = [iso(now), q.price]
+        self._score(articles, now, sess)
         agg = self.aggregate(now)
         self._update_predictions(now, agg)
-        if trading:
-            self._manage_exits(now, clk, agg)
-            self._consider_entries(now, clk, agg)
-            self._record_paths(now)
+        self._manage_exits(now, sess, agg)
+        self._consider_entries(now, sess, agg)
+        self._record_paths(now)
         self._update_picks(now, agg)
         d["updated_at"] = iso(now)
+        d["wall_updated_at"] = iso(self.p.wall_now())
         self.save()
         self.publish()
 
@@ -197,7 +211,7 @@ class Engine:
                 keep.append(a)
         return keep
 
-    def _score(self, articles: list[Article], now: datetime) -> None:
+    def _score(self, articles: list[Article], now: datetime, sess: Session | None = None) -> None:
         d = self.day
         tradable = {s: q for s, q in self.quotes.items() if q.price >= self.s.min_price}
         articles = [a for a in articles if any(s in tradable for s in a.symbols)]
@@ -210,7 +224,11 @@ class Engine:
         if use_llm:
             in0 = getattr(self.scorer, "input_tokens", 0)
             out0 = getattr(self.scorer, "output_tokens", 0)
-            sigs += self.scorer.score(use_llm, tradable, self.names)
+            ctx = None
+            if sess is not None:
+                ctx = {"time_et": et_hhmm(now), "session_phase": sess.phase(now),
+                       "session_end_et": et_hhmm(sess.end), "trading_day": sess.date}
+            sigs += self.scorer.score(use_llm, tradable, self.names, ctx)
             d["llm"]["articles_scored"] += len(use_llm)
             # add this cycle's usage, so the day's total survives restarts
             d["llm"]["input_tokens"] += getattr(self.scorer, "input_tokens", 0) - in0
@@ -228,7 +246,8 @@ class Engine:
         """Combine all of today's signals per symbol, recent + high-impact news weighing most."""
         by_sym: dict[str, list[dict]] = defaultdict(list)
         for sg in self.day["signals"]:
-            by_sym[sg["symbol"]].append(sg)
+            if parse_ts(sg["published_at"]) <= now:  # never use news from after market time `now`
+                by_sym[sg["symbol"]].append(sg)
         out = {}
         for sym, sigs in by_sym.items():
             num = wsum = 0.0
@@ -288,10 +307,10 @@ class Engine:
             })
 
     # ------------------------------------------------------------------ exits
-    def _manage_exits(self, now: datetime, clk: Clock, agg: dict) -> None:
+    def _manage_exits(self, now: datetime, sess: Session, agg: dict) -> None:
         d = self.day
         s = self.s
-        mins_left = minutes_between(now, clk.next_close)
+        mins_left = minutes_between(now, sess.end)
         still_open = []
         for pos in d["positions"]:
             q = self.quotes.get(pos["symbol"])
@@ -324,7 +343,8 @@ class Engine:
             elif held >= s.stall_minutes and 0 < live < 0.5:
                 reason = f"Stalled: {held:.0f} min with only {live:+.2f}%. Take the small gain, free the capital."
             elif mins_left <= s.force_exit_before_close_min:
-                reason = f"End of day: {mins_left:.0f} min to close, never hold overnight. Exit at {live:+.2f}%."
+                reason = (f"End of session: {mins_left:.0f} min before the {et_hhmm(sess.end)} ET session end, "
+                          f"every trade is closed and graded. Exit at {live:+.2f}%.")
             if reason:
                 self._close(pos, now, q.price, reason)
             else:
@@ -338,6 +358,7 @@ class Engine:
             "exit_time": iso(now), "exit_market_price": market_price, "exit_price": fill,
             "exit_reason": reason, "pnl_usd": usd, "pnl_pct": pct,
             "held_min": round(minutes_between(parse_ts(pos["entry_time"]), now), 1),
+            "exit_session": self.day.get("status"), "exit_feed": getattr(self, "feed_label", ""),
         })
         if self.mirror:
             pos["mirror_exit"] = self.mirror.close(pos)
@@ -352,12 +373,13 @@ class Engine:
         skips.append({"time": iso(now), "symbol": sym, "why": why})
         self.day["skips"] = skips[-200:]
 
-    def _consider_entries(self, now: datetime, clk: Clock, agg: dict) -> None:
+    def _consider_entries(self, now: datetime, sess: Session, agg: dict) -> None:
         d = self.day
         s = self.s
-        open_dt = parse_ts(d["session"]["open"]) if d["session"].get("open") else None
-        since_open = minutes_between(open_dt, now) if open_dt else 999
-        mins_left = minutes_between(now, clk.next_close)
+        # settle-in windows: the first minutes of the session and of the regular open are the noisiest
+        since_start = min((m for m in (minutes_between(sess.start, now), minutes_between(sess.open, now)) if m >= 0),
+                          default=0)
+        mins_left = minutes_between(now, sess.end)
         traded = {t["symbol"] for t in d["trades"]} | {p["symbol"] for p in d["positions"]}
         n_trades = len(d["trades"]) + len(d["positions"])
         cands = sorted(agg.items(), key=lambda kv: -abs(kv[1]["p_up"] - 50))
@@ -371,15 +393,14 @@ class Engine:
                 continue
             if not q or q.price < s.min_price:
                 continue
-            if since_open < s.entry_start_delay_min:
+            if since_start < s.entry_start_delay_min:
                 self._skip(now, sym, f"waiting {s.entry_start_delay_min:.0f} min after the open for prices to settle")
                 continue
             if mins_left < s.no_entry_before_close_min:
-                self._skip(now, sym, f"too close to the close ({mins_left:.0f} min left)")
+                self._skip(now, sym, f"too close to the session end ({mins_left:.0f} min left)")
                 continue
             age = minutes_between(a["latest"], now)
-            overnight_ok = open_dt is not None and a["latest"] < open_dt and since_open <= 60
-            if age > s.fresh_news_min and not overnight_ok:
+            if age > s.fresh_news_min:
                 self._skip(now, sym, f"news is {age:.0f} min old - likely priced in")
                 continue
             if len(d["positions"]) >= s.max_open_positions:
@@ -392,6 +413,10 @@ class Engine:
             if chg is not None and ((side == "LONG" and chg > s.max_chase_pct) or (side == "SHORT" and chg < -s.max_chase_pct)):
                 self._skip(now, sym, f"already moved {chg:+.1f}% today - not chasing")
                 continue
+            if q.fresh_ts is not None and minutes_between(q.fresh_ts, now) > s.max_quote_age_min:
+                self._skip(now, sym, f"no trade or quote for {minutes_between(q.fresh_ts, now):.0f} min in the "
+                                     f"{sess.phase(now)} session - too illiquid")
+                continue
             if q.spread_pct is not None and q.spread_pct > s.max_spread_pct:
                 self._skip(now, sym, f"spread too wide ({q.spread_pct:.2f}%)")
                 continue
@@ -402,11 +427,11 @@ class Engine:
             if (side == "LONG" and mom < -s.against_momentum_pct) or (side == "SHORT" and mom > s.against_momentum_pct):
                 self._skip(now, sym, f"price moving against the news ({mom:+.2f}% last 5 min) - waiting")
                 continue
-            self._open(now, clk, sym, side, a, q, mom)
+            self._open(now, sess, sym, side, a, q, mom)
             traded.add(sym)
             n_trades += 1
 
-    def _open(self, now: datetime, clk: Clock, sym: str, side: str, a: dict, q: Quote, mom: float) -> None:
+    def _open(self, now: datetime, sess: Session, sym: str, side: str, a: dict, q: Quote, mom: float) -> None:
         s = self.s
         fill = sim.entry_fill(side, q.price, s.slippage)
         shares = sim.shares_for(s.position_usd, fill)
@@ -416,6 +441,7 @@ class Engine:
             f"News: \"{top.get('headline', '')}\"",
             f"Analysis ({top.get('scored_by', '?')}): {top.get('reason', '')}",
             f"Combined call from {a['n']} article(s): {call_of(a['p_up'])} {conf}% (entry needs >= {s.entry_conf:.0f}%)",
+            f"Session: {sess.phase(now)}, priced from {getattr(self, 'feed_label', '?')} ({q.basis})",
             (f"Price confirms: {mom:+.2f}% over the last 5 min, in the news direction"
              if (mom >= 0.05 if side == "LONG" else mom <= -0.05)
              else f"Price not moving against the news ({mom:+.2f}% last 5 min, limit {self.s.against_momentum_pct}%)"),
@@ -428,12 +454,13 @@ class Engine:
             "entry_time": iso(now), "entry_market_price": q.price, "entry_price": fill,
             "entry_p_up": a["p_up"], "confidence": conf, "headline": top.get("headline", ""),
             "entry_reason": why,
+            "entry_session": sess.phase(now), "entry_feed": getattr(self, "feed_label", ""),
             "plan": {
                 "stop_price": sim.price_for_pnl(side, fill, -s.stop_loss_pct, s.slippage),
                 "breakeven_arm_price": sim.price_for_pnl(side, fill, s.breakeven_trigger_pct, s.slippage),
                 "trail_arm_price": sim.price_for_pnl(side, fill, s.trail_trigger_pct, s.slippage),
                 "target_price": sim.price_for_pnl(side, fill, s.take_profit_pct, s.slippage),
-                "latest_exit_time": iso(clk.next_close - timedelta(minutes=s.force_exit_before_close_min)),
+                "latest_exit_time": iso(sess.end - timedelta(minutes=s.force_exit_before_close_min)),
             },
             "peak_pnl_pct": sim.live_pnl_pct(side, fill, q.price, s.slippage),
         }
@@ -483,7 +510,7 @@ class Engine:
         close_prices = {s: v[1] for s, v in d["last_prices"].items()}
         for pos in list(d["positions"]):  # safety: should be empty thanks to the end-of-day rule
             px = close_prices.get(pos["symbol"], pos.get("last_price", pos["entry_market_price"]))
-            self._close(pos, parse_ts(d["session"]["close"]), px, "Session ended while holding (forced flat at close).")
+            self._close(pos, parse_ts(d["session"]["end"]), px, "Session ended while holding (forced flat at close).")
         d["positions"] = []
         for pr in d["predictions"]:
             cp = close_prices.get(pr["symbol"])

@@ -46,6 +46,13 @@ class Quote:
     ts: datetime | None = None
     volume: float | None = None
     source: str = ""
+    quote_ts: datetime | None = None  # time of the latest bid/ask
+    basis: str = "last trade"  # or "bid/ask mid" when the last trade is stale (thin overnight markets)
+
+    @property
+    def fresh_ts(self) -> datetime | None:
+        ts = [t for t in (self.ts, self.quote_ts) if t is not None]
+        return max(ts) if ts else None
 
     @property
     def change_pct(self) -> float | None:
@@ -151,20 +158,47 @@ class AlpacaProvider:
                 break
         return out
 
-    def snapshots(self, symbols: list[str]) -> dict[str, Quote]:
+    # ------------------------------------------------------------------ sessions
+    _sessions: list | None = None
+    _sessions_at: float = 0.0
+
+    def sessions(self, around: datetime) -> list:
+        """Trading sessions from a few days back to a week ahead (exchange calendar: holidays, half days)."""
+        from .sessions import Session
+
+        if self._sessions is None or time.time() - self._sessions_at > 6 * 3600:
+            from datetime import timedelta
+
+            rows = self._get(self.TRADING, "/v2/calendar", {
+                "start": (around - timedelta(days=4)).strftime("%Y-%m-%d"),
+                "end": (around + timedelta(days=8)).strftime("%Y-%m-%d")})
+            self._sessions = [Session.from_calendar_row(r) for r in rows]
+            self._sessions_at = time.time()
+        return self._sessions
+
+    def price_mode(self, phase: str) -> tuple[str, int]:
+        """(feed, delay in minutes) for a session phase, using only data the free Alpaca plan allows."""
+        if phase == "regular":
+            return "iex", 0
+        if phase == "overnight":
+            return "overnight", 0
+        return "delayed_sip", 15  # pre-market / after-hours: real-time SIP needs a paid plan
+
+    def snapshots(self, symbols: list[str], feed: str | None = None) -> dict[str, Quote]:
+        feed = feed or self.feed
         out: dict[str, Quote] = {}
         syms = sorted({s for s in symbols if s and s.isascii() and len(s) <= 6})
         for i in range(0, len(syms), 100):
             chunk = syms[i : i + 100]
             try:
-                data = self._get(self.DATA, "/v2/stocks/snapshots", {"symbols": ",".join(chunk), "feed": self.feed})
+                data = self._get(self.DATA, "/v2/stocks/snapshots", {"symbols": ",".join(chunk), "feed": feed})
             except ProviderError as e:
                 # one bad symbol (e.g. OTC/foreign) can 400 the whole request: fall back one by one
                 if "400" in str(e) or "422" in str(e):
                     data = {}
                     for s in chunk:
                         try:
-                            data.update(self._get(self.DATA, "/v2/stocks/snapshots", {"symbols": s, "feed": self.feed}))
+                            data.update(self._get(self.DATA, "/v2/stocks/snapshots", {"symbols": s, "feed": feed}))
                         except ProviderError:
                             pass
                 else:
@@ -177,18 +211,28 @@ class AlpacaProvider:
                 daily = snap.get("dailyBar") or {}
                 prev = snap.get("prevDailyBar") or {}
                 price = trade.get("p") or (snap.get("minuteBar") or {}).get("c") or daily.get("c")
+                bp, ap = quote.get("bp") or 0, quote.get("ap") or 0
+                tt = parse_ts(trade["t"]) if trade.get("t") else None
+                qt = parse_ts(quote["t"]) if quote.get("t") else None
+                basis = "last trade"
+                # thin sessions: if the last trade is >5 min older than a valid quote, the quote mid is the
+                # realistic price (a fill at an old trade price wouldn't be possible)
+                if ap >= bp > 0 and qt and (tt is None or (qt - tt).total_seconds() > 300):
+                    price, basis = round((bp + ap) / 2, 4), "bid/ask mid"
                 if not price:
                     continue
                 out[sym] = Quote(
                     symbol=sym,
                     price=float(price),
+                    quote_ts=qt,
+                    basis=basis,
                     prev_close=float(prev["c"]) if prev.get("c") else None,
                     day_open=float(daily["o"]) if daily.get("o") else None,
                     bid=float(quote["bp"]) if quote.get("bp") else None,
                     ask=float(quote["ap"]) if quote.get("ap") else None,
                     ts=parse_ts(trade["t"]) if trade.get("t") else None,
                     volume=float(daily["v"]) if daily.get("v") else None,
-                    source="alpaca",
+                    source=f"alpaca:{feed}",
                 )
         return out
 

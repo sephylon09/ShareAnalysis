@@ -72,7 +72,9 @@ class MoomooProvider(AlpacaProvider):
             found |= {t.rstrip(".") for t in re.findall(r"[A-Z][A-Z0-9.]{0,6}", tail.group(1)) if t.rstrip(".") in cand}
         return found
 
-    def snapshots(self, symbols: list[str]) -> dict[str, Quote]:
+    def snapshots(self, symbols: list[str], feed: str | None = None) -> dict[str, Quote]:
+        if feed not in (None, "iex"):  # outside regular hours use the Alpaca feed for that phase
+            return super().snapshots(symbols, feed)
         syms = sorted({s for s in symbols if s and s.isascii() and s.replace(".", "").isalnum() and len(s) <= 6}
                       - self.rejected)
         out: dict[str, Quote] = {}

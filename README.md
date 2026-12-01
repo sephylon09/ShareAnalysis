@@ -1,19 +1,20 @@
 # News Sim Desk
 
-An app that runs on its own during US market hours. It reads US stock news in real time, predicts whether each
-stock will **rise or fall** (as a 1-99 % chance), and paper-trades the strongest calls (long or short).
-Every buy and sell decision is made live, using only the price at that moment. When the market closes, every call
-and trade is checked against the closing price.
+An app that runs on its own around the clock on US trading days. It reads US stock news in real time, predicts
+whether each stock will **rise or fall** (as a 1-99 % chance), and paper-trades the strongest calls (long or short)
+in every session: overnight, pre-market, regular hours and after-hours. Every buy and sell decision uses only the
+news and prices known at that moment. At the end of each session (20:00 ET), every call and trade is checked against
+the session-end price.
 
 **No real money is used. This is a simulation for learning, not investment advice.**
 
 ```
- GitHub Actions (free, runs every trading day)            GitHub Pages (free)
+ GitHub Actions (free, runs Sun 20:00 to Fri 20:00 ET)     GitHub Pages (free)
  ┌─────────────────────────────────────────────┐         ┌──────────────────────┐
  │ every 60 s:                                  │  push   │ docs/index.html      │
  │  Alpaca news ─► Claude / keyword scorer      │ ──────► │ reads data branch    │
  │  Alpaca prices ─► picks ─► paper entries/exits│ `data`  │ auto-refreshes 60 s  │
- │ after close: grade every call vs close price │ branch  └──────────────────────┘
+ │ 20:00 ET: grade every call vs session end    │ branch  └──────────────────────┘
  └─────────────────────────────────────────────┘
 ```
 
@@ -22,20 +23,42 @@ and trade is checked against the closing price.
 - **Hot picks**: stocks with a strong news call right now, e.g. `NVDA ▲ RISE 78%`, with the headline and the reasoning.
 - **Simulated trades**: for each trade, when it bought (or shorted) and at what price, why, the exit plan set at entry,
   when and why it sold (or covered), the P&L, and a price chart with buy and sell markers.
-- **Result at close**: whether the call was right, whether the trade made money, and how our exit compares with
-  holding until the close.
-- **Prediction log**: every strong call graded right ✔ or wrong ✘ against the closing price, plus overall accuracy.
+- **Result at session end**: whether the call was right, whether the trade made money, and how our exit compares
+  with holding until the session end.
+- **Prediction log**: every strong call graded right ✔ or wrong ✘ against the session-end price, plus overall accuracy.
 - **History**: P&L, win rate and accuracy for every day.
 - Times are shown in ET and in **your local time**.
+
+## Trading hours
+
+Each trading day is one session from **20:00 ET the evening before to 20:00 ET** (17:00 on half days). Monday's
+session starts Sunday 20:00 ET, so the bot trades from Sunday evening to Friday evening. Holidays and half days
+come from Alpaca's exchange calendar.
+
+| Phase (ET) | Prices used (free Alpaca plan) | Timing |
+|---|---|---|
+| Overnight 20:00-04:00 | Alpaca "overnight" feed | live |
+| Pre-market 04:00-09:30 | SIP feed, **15 min delayed** | simulation runs 15 min behind |
+| Regular 09:30-16:00 | IEX feed | live |
+| After-hours 16:00-20:00 | SIP feed, **15 min delayed** | simulation runs 15 min behind |
+
+Real-time pre-market and after-hours prices need a paid data plan. Instead, during those hours the bot runs
+15 minutes behind the clock: at 07:15 it acts as if it were 07:00, uses only news published by 07:00 and fills at
+the 07:00 price. Nothing from the future leaks in. When switching from a live phase to a delayed one (04:00 and
+16:00), the bot pauses for 15 minutes so its clock never goes backwards.
+
+Overnight markets are thin: a stock may not trade for half an hour while its bid/ask quotes stay current. When the
+last trade is more than 5 minutes older than the quotes, the bot uses the bid/ask midpoint as the price, and it
+won't enter a stock with no trade or quote in the last 20 minutes.
 
 ## Trading rules (all in `bot/config.py`, each can be changed with an env variable)
 
 | | Rule |
 |---|---|
 | Fill price | buy = last price **+ $0.01**, sell = last price **− $0.01** (a short is the reverse) |
-| Size | $10,000 per trade, at most 5 open trades and 12 trades a day, one trade per stock per day |
-| Enter | combined news chance ≥ 70 % RISE (long) or FALL (short); the news is ≤ 45 min old (overnight news counts during the first hour); the price is not moving against the news over the last 5 min; the stock has not already moved > 15 % today; spread ≤ 1 %; price ≥ $5; no entries in the first 5 min or the last 30 min |
-| Exit (checked every minute) | stop-loss −1.5 % · **break-even lock**: once a trade is up +0.8 %, it sells if the gain falls back to about zero, so a winner doesn't turn into a loser · trailing stop 0.7 % below the peak once up +1.5 % · take-profit +4 % · new news flips the call · stalled for 2 h with a small gain · always flat 10 min before the close (half days included) |
+| Size | $10,000 per trade, at most 5 open trades and 12 trades a session, one trade per stock per session |
+| Enter | combined news chance ≥ 70 % RISE (long) or FALL (short); the news is ≤ 45 min old; the price is not moving against the news over the last 5 min; the stock has not already moved > 15 % today; spread ≤ 1 %; price ≥ $5; a trade or quote in the last 20 min; no entries in the first 5 min of the session or of the regular open, or in the last 30 min of the session |
+| Exit (checked every minute) | stop-loss −1.5 % · **break-even lock**: once a trade is up +0.8 %, it sells if the gain falls back to about zero, so a winner doesn't turn into a loser · trailing stop 0.7 % below the peak once up +1.5 % · take-profit +4 % · new news flips the call · stalled for 2 h with a small gain · always flat 10 min before the 20:00 ET session end (half days included) |
 
 No rule can promise a trade without a loss. The stop-loss limits the damage, and the break-even lock stops a
 trade that was already winning from ending as a loss.
@@ -89,7 +112,10 @@ After that it runs by itself every weekday. It wakes about 90 min before the ope
 trades during the session, and grades everything at the close. Results appear on the dashboard within about
 5 minutes, because GitHub caches the data files.
 
-## Optional: desktop copy with moomoo prices
+## Optional: desktop copy with moomoo prices (currently switched off)
+
+> The desktop copy is turned off; only the GitHub copy runs. Its Windows scheduled task was written for regular
+> market hours (10 h a day). Re-installing it as is would not cover the 24-hour sessions.
 
 A second copy can run on your Windows PC at the same time as the cloud copy. It uses **moomoo real-time prices**
 through moomoo OpenD. News, the market clock and the hot-stock list still come from Alpaca, using the same keys.
@@ -153,7 +179,8 @@ view at `http://localhost:8765/docs/`.
 | `bot/market_moomoo.py` | moomoo price source and the optional paper-account mirror (desktop copy) |
 | `scripts/` | desktop run script and the Windows scheduled-task installer |
 | `bot/scorer.py` | Claude scorer (structured JSON output) and the keyword fallback |
-| `bot/engine.py` | the loop: picks, entry rules, exit rules, end-of-day grading |
+| `bot/engine.py` | the loop: picks, entry rules, exit rules, end-of-session grading |
+| `bot/sessions.py` | 20:00-to-20:00 ET sessions and their phases (overnight, pre-market, regular, after-hours) |
 | `bot/sim.py` | fill and P&L math with the ±$0.01 rule |
 | `bot/demo.py` | synthetic market for offline testing |
 | `docs/index.html` | dashboard (single file, no build step) |
@@ -162,8 +189,13 @@ view at `http://localhost:8765/docs/`.
 
 ## Known limits
 
-- Alpaca's free plan prices come from the IEX exchange. They are real time but cover only part of the market's
-  volume, so a quiet stock's "last price" can lag by seconds.
+- Alpaca's free plan: regular hours come from the IEX exchange (real time, but only part of the market's volume);
+  overnight comes from a live overnight venue feed; pre-market and after-hours use 15-minute-delayed SIP data, so
+  the simulation runs 15 minutes behind in those hours. Overnight and extended-hours markets are much thinner than
+  regular hours, with wider spreads; the ±$0.01 fill rule is most optimistic there.
+- The bot now runs on GitHub Actions almost continuously on weekdays. Public repos get unlimited free minutes, but
+  GitHub's terms expect Actions to be used for the repository's own build/test work, and very heavy, service-like
+  use could get the workflow disabled. If that happens, the same code runs unchanged on any always-on machine.
 - GitHub's scheduler can start a run 5-15 minutes late. The bot catches up on any news it missed, but it can only
   trade at the prices it sees after it starts.
 - The workflow fires every 30 min. When a run is already going, the next one waits, and older waiting runs show

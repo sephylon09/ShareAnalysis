@@ -66,6 +66,7 @@ class Settings:
     max_chase_pct: float = field(default_factory=lambda: _f("MAX_CHASE_PCT", 15))
     against_momentum_pct: float = field(default_factory=lambda: _f("AGAINST_MOMENTUM_PCT", 0.4))
     max_spread_pct: float = field(default_factory=lambda: _f("MAX_SPREAD_PCT", 1.0))
+    max_quote_age_min: float = field(default_factory=lambda: _f("MAX_QUOTE_AGE_MIN", 20))  # no trade for this long = illiquid
 
     # --- exit rules (all decided live, never with hindsight) ---
     stop_loss_pct: float = field(default_factory=lambda: _f("STOP_LOSS_PCT", 1.5))

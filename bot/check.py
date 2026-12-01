@@ -39,8 +39,19 @@ def main() -> int:
         line(False, f"market clock: {e}  <- usually wrong keys, or live keys instead of paper keys")
         return 1
     try:
-        q = p.snapshots(["AAPL", "NVDA", "TSLA"])
-        line(bool(q), "prices: " + ", ".join(f"{k} ${v.price:.2f}" for k, v in sorted(q.items())))
+        sess = next((x for x in p.sessions(c.now) if x.start <= c.now < x.end), None)
+        if sess:
+            phase = sess.phase(c.now)
+            feed, delay = p.price_mode(phase)
+            line(True, f"session {sess.date}: now {phase} -> prices from '{feed}'"
+                       + (f" ({delay} min delayed, simulation runs {delay} min behind)" if delay else " (live)")
+                       + f"; session ends {et_hhmm(sess.end)} ET")
+        else:
+            feed = "iex"
+            line(True, "no trading session right now (weekend/holiday)")
+        q = p.snapshots(["AAPL", "NVDA", "TSLA"], feed)
+        line(bool(q), "prices: " + ", ".join(f"{k} ${v.price:.2f} (last trade {et_hhmm(v.ts)} ET)" if v.ts else
+                                            f"{k} ${v.price:.2f}" for k, v in sorted(q.items())))
     except ProviderError as e:
         line(False, f"prices: {e}")
     try:
@@ -52,23 +63,26 @@ def main() -> int:
     hot = p.hot_symbols(10)
     line(bool(hot), f"hot stocks screener: {len(hot)} symbols" + (f" (e.g. {', '.join(h.symbol for h in hot[:5])})" if hot else ""))
 
-    print("moomoo (desktop copy only)")
-    try:
-        import os
+    if "--moomoo" not in sys.argv:
+        print("moomoo: skipped (desktop copy is off; run with --moomoo to test OpenD)")
+    else:
+      print("moomoo (desktop copy)")
+      try:
+          import os
 
-        from .market_moomoo import MoomooProvider
+          from .market_moomoo import MoomooProvider
 
-        mp = MoomooProvider(s.alpaca_key, s.alpaca_secret, os.environ.get("MOOMOO_OPEND_HOST", "127.0.0.1"),
-                            int(os.environ.get("MOOMOO_OPEND_PORT", "11111")))
-        try:
-            mq = mp._moomoo_snap(["AAPL", "NVDA", "TSLA"])
-            line(bool(mq), "OpenD prices: " + ", ".join(f"{k} ${v.price:.2f}" for k, v in sorted(mq.items())))
-        finally:
-            mp.shutdown()
-    except ImportError:
-        print("  --   moomoo-api not installed (only needed for the desktop copy)")
-    except Exception as e:  # noqa: BLE001
-        print(f"  --   OpenD not reachable ({type(e).__name__}: {str(e)[:100]}); only needed for the desktop copy")
+          mp = MoomooProvider(s.alpaca_key, s.alpaca_secret, os.environ.get("MOOMOO_OPEND_HOST", "127.0.0.1"),
+                              int(os.environ.get("MOOMOO_OPEND_PORT", "11111")))
+          try:
+              mq = mp._moomoo_snap(["AAPL", "NVDA", "TSLA"])
+              line(bool(mq), "OpenD prices: " + ", ".join(f"{k} ${v.price:.2f}" for k, v in sorted(mq.items())))
+          finally:
+              mp.shutdown()
+      except ImportError:
+          print("  --   moomoo-api not installed (only needed for the desktop copy)")
+      except Exception as e:  # noqa: BLE001
+          print(f"  --   OpenD not reachable ({type(e).__name__}: {str(e)[:100]}); only needed for the desktop copy")
 
     print("Claude")
     if not s.anthropic_key_present:
